@@ -1,10 +1,16 @@
+import os
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from blockchain import rpc
+try:
+    from blockchain import rpc
+except ModuleNotFoundError as error:
+    if error.name != 'requests' or 'DAEMON_RECOVERY_TEST_MONGO' in os.environ:
+        raise
+    raise unittest.SkipTest('missing RPC runtime dependency: requests') from error
 
 
 class CoreDecodeTest(unittest.TestCase):
