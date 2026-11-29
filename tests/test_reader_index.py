@@ -18,15 +18,20 @@ class ReaderIndexTests(unittest.TestCase):
     def setUp(self):
         reader.require_block_index.cache_clear()
         self.addCleanup(reader.require_block_index.cache_clear)
-        model_patch = patch.object(reader, 'Block')
-        self.model = model_patch.start()
-        self.addCleanup(model_patch.stop)
-        self.model._meta = {}
+        self.models = []
+        for name in ('Block', 'Address', 'UTXO'):
+            model_patch = patch.object(reader, name)
+            model = model_patch.start()
+            self.addCleanup(model_patch.stop)
+            model._meta = {}
+            self.models.append(model)
         client_patch = patch.object(reader, 'MongoClient')
         self.make_client = client_patch.start()
         self.addCleanup(client_patch.stop)
         db = self.make_client.return_value.__enter__.return_value.get_default_database.return_value
         self.collection = db.__getitem__.return_value
+        self.collection.read_preference = reader.ReadPreference.PRIMARY
+        self.collection.name = 'block'
         self.ready = {'name': 'custom_height', 'key': {'height': 1}}
 
     def catalog(self, *rows):
@@ -38,10 +43,12 @@ class ReaderIndexTests(unittest.TestCase):
         self.assertIsNone(reader.configure_block_index('manage'))
         with self.assertRaises(ValueError):
             reader.configure_block_index('other')
-        self.assertEqual(self.model._meta, {})
+        for model in self.models:
+            self.assertEqual(model._meta, {})
         self.assertIs(reader.configure_block_index('verify'), reader.require_block_index)
-        self.assertIs(self.model._meta['auto_create_index'], False)
-        self.model._get_collection.assert_not_called()
+        for model in self.models:
+            self.assertIs(model._meta['auto_create_index'], False)
+            model._get_collection.assert_not_called()
         self.make_client.assert_not_called()
 
     def test_only_complete_visible_height_index_is_eligible(self):
@@ -79,3 +86,20 @@ class ReaderIndexTests(unittest.TestCase):
         self.collection.find_one.side_effect = None
         reader.require_block_index(100)
         self.assertEqual(self.collection.list_indexes.call_count, 3)
+
+    def test_replica_catalog_uses_the_same_preference_as_the_hinted_read(self):
+        pref = reader.ReadPreference.SECONDARY
+        self.collection.read_preference = pref
+        command = self.collection.database.command
+        for response, error in (({'id': 17, 'firstBatch': [self.ready]}, 'Cannot verify'),
+                                ({'id': 0, 'firstBatch': []}, 'missing or unusable')):
+            command.return_value = {'cursor': response}
+            with self.assertRaisesRegex(reader.ReaderIndexUnavailable, error):
+                reader.require_block_index(100)
+        self.collection.find_one.assert_not_called()
+        command.return_value = {'cursor': {'id': 0, 'firstBatch': [self.ready]}}
+        reader.require_block_index(100)
+        command.assert_called_with('listIndexes', 'block', cursor={'batchSize': 65},
+                                   read_preference=pref, maxTimeMS=2000)
+        self.collection.list_indexes.assert_not_called()
+        self.collection.find_one.assert_called_once()

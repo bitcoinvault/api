@@ -1,10 +1,11 @@
+from contextlib import contextmanager
 from functools import lru_cache
 
-from pymongo import MongoClient
+from pymongo import MongoClient, ReadPreference
 from pymongo.errors import PyMongoError
 
 from db.db import get_db_uri
-from db.models import Block
+from db.models import Address, Block, UTXO
 
 
 class ReaderIndexUnavailable(RuntimeError):
@@ -17,7 +18,8 @@ def configure_block_index(mode):
     if mode != 'verify':
         raise ValueError('API_BLOCK_INDEX_MODE must be manage or verify')
     # Set before the first QuerySet is constructed, in the HTTP process only.
-    Block._meta['auto_create_index'] = False
+    for model in (Block, Address, UTXO):
+        model._meta['auto_create_index'] = False
     return require_block_index
 
 
@@ -36,7 +38,7 @@ def require_block_index(worker_pid):
 
 
 def _check_height_index(collection):
-    with collection.list_indexes() as indexes:
+    with _index_catalog(collection) as indexes:
         for index in indexes:
             if (list(index['key'].items()) == [('height', 1)]
                     and not index.get('hidden') and not index.get('sparse')
@@ -47,3 +49,19 @@ def _check_height_index(collection):
                                     sort=[('height', -1)], max_time_ms=2000)
                 return
     raise ReaderIndexUnavailable('Required ascending block height index is missing or unusable')
+
+
+@contextmanager
+def _index_catalog(collection):
+    if collection.read_preference == ReadPreference.PRIMARY:
+        with collection.list_indexes() as indexes:
+            yield indexes
+        return
+    # PyMongo 3.x list_indexes() overrides the collection preference with PRIMARY.
+    # Ask for more than MongoDB's 64-index limit; never accept a partial catalog.
+    cursor = collection.database.command(
+        'listIndexes', collection.name, cursor={'batchSize': 65},
+        read_preference=collection.read_preference, maxTimeMS=2000)['cursor']
+    if cursor['id'] != 0:
+        raise ReaderIndexUnavailable('Cannot verify the block height index')
+    yield cursor['firstBatch']

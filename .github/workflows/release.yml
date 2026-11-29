@@ -53,6 +53,7 @@ jobs:
       - name: Build and test application image
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/ecr-publish
+          MONGO_IMAGE: mongo:6.0.3@sha256:db616c3ceb0a82837d8ad6382ee93aff4fae89f9b7ad37b3e6c07f35f1559345
         run: |
           docker build --file Dockerfile.release --network none \
             --label "org.opencontainers.image.revision=$IMAGE_TAG" -t "$BUILD_NAME" .
@@ -66,6 +67,8 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/tests,readonly" \
             --entrypoint python "$BUILD_NAME" -B /tests/runtime/check_reader_worker.py
+          docker pull "$MONGO_IMAGE"
+          python3 -B tests/runtime/check_secondary_reader.py --runtime-image "$BUILD_NAME" --mongo-image "$MONGO_IMAGE"
 
       - name: Publish verified image
         env:

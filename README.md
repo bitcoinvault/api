@@ -72,7 +72,11 @@ HTTP 503 and retry the check on the next request. Restart workers to recheck
 after changing the index or replacing the database.
 
 The probe uses a short-lived connection to the same database with the same
-credentials. Server selection, connection and pool waits are limited to
+credentials and read preference as the reader. For example, with
+`readPreference=secondary` the catalog check and hinted read can run without
+a primary. In verify mode the HTTP process also skips automatic index
+management for the address and UTXO collections it opens on each worker.
+Server selection, connection and pool waits are limited to
 1.5 seconds each; the socket timeout is 2.5 seconds and reads are not
 retried. These are per-operation limits for the probe, not timeouts on
 normal wallet or chart queries.
