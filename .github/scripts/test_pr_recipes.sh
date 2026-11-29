@@ -21,7 +21,8 @@ for recipe in Dockerfile.release Dockerfile.io-relief; do
     sed 's/^FROM .*/FROM btcv-pr-recipe-base/' "$recipe" |
         docker build --pull=false --network none -t "$image" -f - .
     docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --pids-limit 128 --memory 256m --cpus 1 --entrypoint python \
+        --pids-limit 128 --memory 256m --cpus 1 --entrypoint sh \
         --mount "type=bind,source=$PWD/tests,target=/tests,readonly" "$image" \
-        -B -m unittest discover -s /tests -p test_vault_journal.py -v
+        -ec 'python -B -c "import db.block_recovery"
+             exec python -B -m unittest discover -s /tests -p test_vault_journal.py -v'
 done

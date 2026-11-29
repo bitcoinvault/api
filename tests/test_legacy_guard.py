@@ -9,9 +9,15 @@ import uuid
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from bson import BSON
-from pymongo import MongoClient
-from db import block_recovery as r
+try:
+    from bson import BSON
+    from pymongo import MongoClient
+    from db import block_recovery as r
+except ModuleNotFoundError as error:
+    if ("DAEMON_RECOVERY_TEST_MONGO" in os.environ
+            or error.name not in ("bson", "mongoengine", "pymongo", "requests")):
+        raise
+    raise unittest.SkipTest(f"missing daemon runtime dependency: {error.name}") from error
 
 
 class LegacyGuardTest(unittest.TestCase):

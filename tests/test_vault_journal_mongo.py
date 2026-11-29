@@ -10,9 +10,12 @@ import uuid
 from unittest.mock import patch
 
 from test_vault_journal import block, block_id, expected, fixture_decode, hid, inventory, journal
-from db.models import Address, Block, UTXO
-from pymongo import MongoClient
-from pymongo.collection import Collection
+
+# Discovery can omit this suite; explicit runs still go through require_stage().
+if journal is not None:
+    from db.models import Address, Block, UTXO
+    from pymongo import MongoClient
+    from pymongo.collection import Collection
 
 
 CRASH = 86

@@ -1,5 +1,6 @@
 """Closed accounting fixtures. Heights model ordering, not consensus maturity."""
 import copy
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -7,8 +8,14 @@ from unittest.mock import Mock, call, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from db import block_recovery as journal
-from db.models import Address, UTXO
+try:
+    from db import block_recovery as journal
+    from db.models import Address, UTXO
+except ModuleNotFoundError as error:
+    if ("DAEMON_RECOVERY_TEST_MONGO" in os.environ
+            or error.name not in ("bson", "mongoengine", "pymongo", "requests")):
+        raise
+    journal = None
 
 
 REGTEST = "01cead69f2b51e214e1c2cd50e3744428cae526db87b2ff8f32489ff801d0f1d"
@@ -154,6 +161,7 @@ def inventory(utxos, addresses):
             {a["_id"]: a["balance"] for a in addresses})
 
 
+@unittest.skipIf(journal is None, "requires daemon runtime dependencies")
 class VaultPlannerTest(unittest.TestCase):
     def setUp(self):
         self.documents = {UTXO._get_collection_name(): {}, Address._get_collection_name(): {}}
