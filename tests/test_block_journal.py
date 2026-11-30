@@ -1,6 +1,7 @@
 """Protocol boundaries without network or MongoDB; use the daemon's dependencies."""
 import copy
 import hashlib
+import os
 from decimal import Decimal
 from pathlib import Path
 import sys
@@ -12,7 +13,8 @@ try:
     from bson import BSON
     from db import block_recovery as recovery
 except ModuleNotFoundError as error:
-    if error.name not in ('bson', 'mongoengine', 'pymongo'):
+    if ('DAEMON_RECOVERY_TEST_MONGO' in os.environ
+            or error.name not in ('bson', 'mongoengine', 'pymongo', 'requests')):
         raise
     recovery = None
 
