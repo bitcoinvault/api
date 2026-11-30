@@ -9,6 +9,9 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+TESTS_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TESTS_DIR))
+
 from recovery_smoke import application_digest, validate_environment, verify_restored_copy
 import recovery_smoke
 
@@ -205,7 +208,7 @@ def test_restored_copy_rejects_reordered_partial_index_literal(copies):
 
 
 def test_optimized_python_must_not_skip_fixture_verification():
-    root = Path(__file__).resolve().parents[1]
+    root = TESTS_DIR.parent
     code = '''
 import sys
 from unittest.mock import MagicMock
@@ -314,7 +317,7 @@ source "$1"
 
 
 def run_shell_guard(failure, **overrides):
-    root = Path(__file__).resolve().parents[1]
+    root = TESTS_DIR.parent
     env = dict(os.environ, TEST_DATABASE='api_cache_http_guard', TEST_NETWORK='isolated-fixture',
                API_IMAGE='api-candidate', DOCKER_HOST='unix:///var/run/docker.sock',
                DOCKER_CONTEXT='', DOCKER_TLS_VERIFY='', DOCKER_CERT_PATH='', FAKE_FAILURE=failure)

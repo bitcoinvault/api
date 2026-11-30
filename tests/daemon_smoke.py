@@ -24,6 +24,7 @@ def main():
 
     try:
         connect(host=get_db_uri())
+        daemon.prepare_writer()
         daemon.update_analyzer()
         daemon.update_blockchain()
         generation = query_cache.get_generation()

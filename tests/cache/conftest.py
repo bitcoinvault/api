@@ -25,7 +25,7 @@ os.environ['DB_PORT'] = str(urlsplit(URI).port or 27017)
 os.environ['DB_USERNAME'] = ''
 os.environ['DB_PASSWORD'] = ''
 os.environ['DB_URI_PARAMS'] = ''
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 
 
 @pytest.fixture(autouse=True)

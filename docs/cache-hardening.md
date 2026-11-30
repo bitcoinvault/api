@@ -28,6 +28,22 @@ formats are unchanged.
 
 The legacy cache is not migrated or deleted. Its cleanup is separate maintenance.
 
+### Writer handoff
+
+The journal still requires one externally fenced writer. Stop the previous
+writer before switching modes. Before any replay or new intent, the journal
+durably replaces the observed ready generation with an unready journal marker
+(or inserts it on an empty database). A competing generation change or an
+unfinished legacy batch stops the handoff before journal writes. The marker
+survives restart: independent HTTP processes bypass cache while it is present.
+Non-primary and verify-only readers bypass cache regardless of generation.
+
+Returning to legacy requires fencing the journal writer and passing the
+existing journal-intent and vault-reservation startup checks. Only then may
+the daemon retire its journal marker. It never restores the old ready token;
+the next verified legacy write can publish a new one. This is not a lock
+against concurrent journal writers, snapshot isolation or an online cutover.
+
 ## Compatibility and limitations
 
 **Operational change:** the daemon stops on unfinished updates or noncanonical
@@ -93,7 +109,7 @@ docker run --rm --network api-cache-test-network \
   -e TEST_MONGODB_URI=mongodb://api-cache-test-mongo:27017 \
   -e COVERAGE_FILE=/tmp/cache.coverage \
   --mount "type=bind,source=$PWD,target=/work,readonly" \
-  api-cache-tests:local tests -q --cov=db.query_cache --cov-branch \
+  api-cache-tests:local tests/cache -q --cov=db.query_cache --cov-branch \
   --cov-report=term-missing --cov-fail-under=80
 
 docker run --detach --rm --name api-cache-test-rpc \

@@ -1,4 +1,5 @@
 import logging
+import os
 from decimal import Decimal
 from time import sleep
 
@@ -6,6 +7,7 @@ from mongoengine import connect
 
 from blockchain.blockchain_analyzer import BlockchainAnalyzer
 from blockchain.rpc import RPCError, get_block, get_block_count, get_block_hash
+from db import block_recovery
 from db.db import get_db_uri, get_address, get_addresses, get_blockchain, get_utxos, insert_address, insert_block
 from db import query_cache
 
@@ -23,6 +25,9 @@ logging.basicConfig(
 
 analyzer = BlockchainAnalyzer()
 MAX_CHUNK_SIZE = 2000
+# Disable only automatic whole-history chart warming; ingestion and HTTP
+# chart queries retain their existing behavior. Enabled by default for rollback.
+PREWARM_ALL_STATS = os.environ.get('PREWARM_ALL_STATS', 'true').strip().lower() not in ('0', 'false', 'no')
 
 period_block_map = {
     'hour': 6,
@@ -91,50 +96,112 @@ def update_analyzer():
     analyzer.set_utxos(get_utxos())
 
 
-def _verify_stored_tip(node_height):
+class _NonCanonicalTip(RuntimeError):
+    pass
+
+
+class _PollReadError(RPCError):
+    """This poll has no outstanding data writes; another writer's state is not ours."""
+
+
+def _poll_read(function, *args):
+    try:
+        return function(*args)
+    except RPCError as error:
+        raise _PollReadError(str(error)) from error
+
+
+def _verify_stored_tip():
+    node_height = get_block_count()
     tip = get_blockchain().only('hash', 'height').order_by('-height').first()
     if type(node_height) is not int or node_height < 0:
         raise RPCError('RPC returned an invalid chain height')
     if tip is None:
-        return None
+        return node_height, None
     if tip.height > node_height:
         raise RPCError('RPC node is behind the stored tip; waiting for synchronization')
     node_hash = get_block_hash(tip.height)
     if not isinstance(node_hash, str) or not node_hash:
         raise RPCError('RPC returned an invalid tip hash')
     if node_hash != tip.hash:
-        query_cache.invalidate()
-        raise RuntimeError('Stored blockchain tip is not canonical; verified recovery required')
-    return tip
+        raise _NonCanonicalTip('Stored blockchain tip is not canonical; verified recovery required')
+    return node_height, tip
 
 
-def _verify_completed_update(height, block_hash):
-    tip = _verify_stored_tip(get_block_count())
-    if tip is None or tip.height != height or tip.hash != block_hash:
-        query_cache.invalidate()
-        raise RuntimeError('Stored tip changed before canonical verification; verified recovery required')
+def _verify_completed_update(generation, height, block_hash):
+    try:
+        _, tip = _poll_read(_verify_stored_tip)
+        if tip is None or tip.height != height or tip.hash != block_hash:
+            raise _NonCanonicalTip('Stored tip changed before canonical verification; verified recovery required')
+    except _NonCanonicalTip:
+        if query_cache.finish_verification(generation, canonical=False):
+            raise
+        return False
+    return query_cache.finish_verification(generation, canonical=True)
+
+
+def update_with_journal():
+    query_cache.enter_journal_mode()
+    genesis = None
+
+    def anchored_hash(height):
+        # Bind pending replay and new plans to this poll's Core, never a process-wide default.
+        nonlocal genesis
+        if genesis is None:
+            genesis = block_recovery.known_genesis(get_block_hash(0))
+        return genesis if height == 0 else get_block_hash(height)
+
+    recovered = block_recovery.apply_pending(anchored_hash)
+    tip = block_recovery.checkpoint()
+    last = -1 if tip is None else tip['height']
+    target = get_block_count()
+    if target < last or (tip and get_block_hash(last) != tip['_id']):
+        raise ValueError('committed checkpoint is no longer canonical; refusing forward ingestion')
+    for height in range(last + 1, target + 1):
+        raw = get_block(height)
+        if raw['height'] != height:
+            raise ValueError('unexpected height from Core')
+        block_recovery.ingest_block(raw, get_block_hash, genesis_hash=anchored_hash(0))
+    if recovered or target > last:
+        update_analyzer()
+        return True
+    return False
 
 
 def update_blockchain():
     def _reexecute_queries():
         analyzer.piechart_data(100, 1, analyzer.max_block_number())
-        periods = ['week', 'month', 'all']
+        periods = ['week', 'month']
+        if PREWARM_ALL_STATS:
+            periods.append('all')
         for period in periods:
             interval, lower_height, upper_height = period_to_block_range_and_interval(period)
             analyzer.mining_difficulty(interval, lower_height, upper_height)
             analyzer.transaction_volume(interval, lower_height, upper_height)
 
-    pending = query_cache.get_pending_verification()
-    if pending is not None:
-        _verify_completed_update(pending.verification_height, pending.verification_hash)
-        query_cache.complete_update(pending.generation)
-        _reexecute_queries()
+    mode = os.environ.get('DAEMON_RECOVERY_MODE', 'legacy')
+    if mode == 'journal':
+        if update_with_journal():
+            _reexecute_queries()
+        return
+    if mode != 'legacy':
+        raise ValueError('unknown DAEMON_RECOVERY_MODE')
+
+    state = query_cache.get_update_state()
+    if state is not None and not state.ready:
+        if _verify_completed_update(state.generation, state.verification_height, state.verification_hash):
+            _reexecute_queries()
         return
 
-    query_cache.assert_no_pending_update()
-    start_block_number = analyzer.max_block_number() + 1
-    end_block_number = get_block_count() + 1
-    tip = _verify_stored_tip(end_block_number - 1)
+    expected_generation = state.generation if state is not None else None
+    try:
+        node_height, tip = _poll_read(_verify_stored_tip)
+    except _NonCanonicalTip:
+        if query_cache.try_begin_update(expected_generation) is not None:
+            raise
+        return
+    start_block_number = tip.height + 1 if tip is not None else 0
+    end_block_number = node_height + 1
     if start_block_number == end_block_number:
         return
 
@@ -154,16 +221,19 @@ def update_blockchain():
             for idx in range(new_start_block_number, new_end_block_number):
                 logging.debug("Processing block = {}".format(idx))
 
-                block = get_block(idx)
+                if generation is None:
+                    block = _poll_read(get_block, idx)
+                    generation = query_cache.try_begin_update(expected_generation)
+                    if generation is None:
+                        return
+                else:
+                    block = get_block(idx)
                 if (block.get('height') != idx or
                         (previous_hash is not None and block.get('previousblockhash') != previous_hash)):
-                    query_cache.invalidate()
                     raise RuntimeError('Fetched block does not extend the canonical chain; verified recovery required')
                 n_utxos = {}
                 d_utxos = {}
 
-                if generation is None:
-                    generation = query_cache.begin_update()
                 insert_block(block, n_utxos, d_utxos)
                 previous_hash = block['hash']
                 new_utxos = {**new_utxos, **n_utxos}
@@ -177,9 +247,8 @@ def update_blockchain():
         raise
 
     query_cache.mark_writes_complete(generation, end_block_number - 1, previous_hash)
-    _verify_completed_update(end_block_number - 1, previous_hash)
-    query_cache.complete_update(generation)
-    _reexecute_queries()
+    if _verify_completed_update(generation, end_block_number - 1, previous_hash):
+        _reexecute_queries()
 
 
 def try_to_connect():
@@ -190,15 +259,27 @@ def try_to_connect():
         raise
 
 
+def prepare_writer():
+    """After connect, before the first poll, with the previous writer fenced."""
+    mode = os.environ.get('DAEMON_RECOVERY_MODE', 'legacy')
+    if mode == 'legacy':
+        block_recovery.require_legacy_compatible()
+        query_cache.leave_journal_mode()
+    elif mode != 'journal':
+        raise ValueError('unknown DAEMON_RECOVERY_MODE')
+
+
 def run():
     try_to_connect()
+    prepare_writer()
     update_analyzer()
     while True:
         try:
             update_blockchain()
         except RPCError as error:
-            if query_cache.get_pending_verification() is None:
-                query_cache.assert_no_pending_update()
+            if (os.environ.get('DAEMON_RECOVERY_MODE', 'legacy') == 'legacy'
+                    and not isinstance(error, _PollReadError)):
+                query_cache.get_update_state()
             logging.warning('%s; retrying after the polling interval', error)
         sleep(5)
 
