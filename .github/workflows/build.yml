@@ -57,7 +57,7 @@ jobs:
             -e COVERAGE_FILE=/tmp/cache.coverage \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
             --mount "type=bind,source=$RUNNER_TEMP/api-reports,target=/reports" \
-            api-cache-tests tests -q --tb=short \
+            api-cache-tests tests/cache -q --tb=short \
             --junitxml=/reports/junit.xml \
             --cov=db.query_cache --cov-branch \
             --cov-report=term-missing --cov-report=xml:/reports/coverage.xml \
@@ -117,15 +117,51 @@ jobs:
           docker rm -f api-cache-smoke-ci api-cache-test-rpc api-cache-test-mongo >/dev/null 2>&1 || true
           docker network rm api-cache-ci >/dev/null 2>&1 || true
 
+  release-recipes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout candidate and recipe base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+
+      - name: Build docker image
+        run: docker build -t bitcoin-vault-api-ci .
+
+      - name: Exercise full and selective release recipes without registry credentials
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || 'origin/master' }}
+        run: bash .github/scripts/test_pr_recipes.sh "$PR_BASE_SHA"
+
+      - name: Run offline regression tests in the built image
+        run: >-
+          docker run --rm --network none --read-only
+          --cap-drop ALL --security-opt no-new-privileges
+          --pids-limit 128 --memory 256m --cpus 1
+          --mount "type=bind,source=${{ github.workspace }}/tests,target=/tests,readonly"
+          --entrypoint python bitcoin-vault-api-ci
+          -B -m unittest discover -s /tests -p 'test_*.py' -v
+
+      - name: Run daemon and vault journal recovery on standalone recovery-mongo
+        env:
+          MONGO_IMAGE: mongo:6.0.3@sha256:db616c3ceb0a82837d8ad6382ee93aff4fae89f9b7ad37b3e6c07f35f1559345
+        run: |
+          docker pull "$MONGO_IMAGE"
+          python3 -B tests/run_daemon_recovery.py worktree --runtime-image bitcoin-vault-api-ci --mongo-image "$MONGO_IMAGE"
+
   build-required:
     name: build
-    needs: [build]
+    needs: [build, release-recipes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require every MongoDB matrix job to succeed
+      - name: Require both the MongoDB matrix and the release recipe checks
         env:
           MATRIX_RESULT: ${{ needs.build.result }}
-        run: test "$MATRIX_RESULT" = success
+          RECIPES_RESULT: ${{ needs.release-recipes.result }}
+        run: test "$MATRIX_RESULT" = success && test "$RECIPES_RESULT" = success
 

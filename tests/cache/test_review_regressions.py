@@ -53,9 +53,35 @@ def test_missing_tracked_output_is_still_an_error(daemon, monkeypatch):
     assert Block.objects(hash='block-11').first() is None
 
 
+@pytest.mark.parametrize('script_type,script_hex', [
+    ('pubkeyhash', '76a914' + '42' * 20 + '88ac'),
+    ('nonstandard', '76a914' + '42' * 20 + '88ac'),
+    ('unknown', '51'),
+])
+def test_incomplete_prevout_cannot_certify_balances(daemon, monkeypatch, script_type, script_hex):
+    previous = {'txid': 'missing', 'vout': [{'n': 0, 'scriptPubKey': {
+        'type': script_type, 'hex': script_hex,
+    }}]}
+    monkeypatch.setattr(db, 'get_raw_transaction', lambda txid: previous)
+    monkeypatch.setattr(daemon, 'get_block_count', lambda: 11)
+    monkeypatch.setattr(daemon, 'get_block', lambda height: block(height, [
+        transaction('spend', [{'txid': 'missing', 'vout': 0}], ['recipient']),
+    ]))
+
+    with pytest.raises(rpc.RPCError, match='did not prove'):
+        daemon.update_blockchain()
+
+    assert Block.objects(hash='block-11').first() is None
+    assert Address.objects.get(hash='address-one').balance == 7
+    assert Address.objects(hash='recipient').first() is None
+    assert query_cache.get_generation() is None
+
+
 @pytest.mark.parametrize('previous', [
     {'txid': 'wrong', 'vout': []},
     {'txid': 'missing', 'vout': []},
+    {'txid': 'missing', 'vout': [{'n': False, 'scriptPubKey': {'type': 'nonstandard', 'hex': '51'}}]},
+    {'txid': 'missing', 'vout': [{'n': 1}, {'n': 0, 'scriptPubKey': {'type': 'nonstandard', 'hex': '51'}}]},
     {'txid': 'missing', 'vout': [{'n': 0, 'scriptPubKey': {}}]},
     {'txid': 'missing', 'vout': [{'n': 0, 'scriptPubKey': {
         'hex': '51', 'type': 'nonstandard', 'address': 'single-address',
