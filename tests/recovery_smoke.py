@@ -46,22 +46,22 @@ def validate_environment(values):
 
 
 def application_digest(database):
-    from bson import BSON, json_util
+    from bson import BSON
 
     digest = hashlib.sha256()
     for name in sorted(database.list_collection_names()):
         if name in CACHE_COLLECTIONS:
             continue
         collection = database[name]
-        indexes = {}
-        for index_name, options in collection.index_information().items():
-            indexes[index_name] = {key: value for key, value in options.items()
-                                   if key not in ('ns', 'v')}
-        metadata = json_util.dumps(
-            {'options': collection.options(), 'indexes': indexes},
-            json_options=json_util.CANONICAL_JSON_OPTIONS,
-            sort_keys=True, separators=(',', ':'))
-        digest.update(BSON.encode({'collection': name, 'metadata': metadata}))
+        # Sort names, not their values: BSON field order can change a literal $eq match.
+        indexes = {
+            index_name: {key: value for key, value in sorted(options.items())
+                         if key not in ('ns', 'v')}
+            for index_name, options in sorted(collection.index_information().items())
+        }
+        digest.update(BSON.encode({'collection': name,
+                                   'options': dict(sorted(collection.options().items())),
+                                   'indexes': indexes}))
         for document in collection.find().sort('_id', 1):
             digest.update(BSON.encode(document))
     return digest.hexdigest()
@@ -242,6 +242,17 @@ def verify_api(get_json):
             'Restored API wallet count differs from the independently known fixture')
 
 
+def verify_post_fork_reads(database, expected_digest, get_json):
+    verify_stopped_state(database, expected_digest)
+    before = cache_digest(database)
+    for _ in range(2):
+        verify_api(get_json)
+    verify_stopped_state(database, expected_digest)
+    require(cache_digest(database) == before,
+            'Persisted cache documents differ before and after post-fork API reads')
+    return 'persisted_cache_documents_unchanged_readiness_false_before_and_after'
+
+
 @contextmanager
 def restored_api(database):
     env = dict(os.environ, DB_NAME=database)
@@ -315,13 +326,7 @@ def exercise(source, restored):
         verify_fixture(restored, 1)
         require(application_digest(restored) == completed, 'API changed restored application data')
         run_once(restored.name, mode='reorg', expected_error='canonical')
-        verify_stopped_state(restored, completed)
-        disabled_cache = cache_digest(restored)
-        for _ in range(2):
-            verify_api(get_json)
-        verify_stopped_state(restored, completed)
-        require(cache_digest(restored) == disabled_cache,
-                'API changed cache or certified readiness after the fork')
+        api_after_fork = verify_post_fork_reads(restored, completed, get_json)
         run_once(restored.name, expected_error='unfinished')
         verify_stopped_state(restored, completed)
     return {
@@ -333,7 +338,7 @@ def exercise(source, restored):
         'completed_write_restart': 'verified_without_double_balances',
         'reorg_restart': 'blocked_without_data_mutation',
         'restored_gunicorn_api': 'known_fixture_status_and_wallet_count',
-        'api_after_fork': 'reads_without_cache_writes_or_readiness_certification',
+        'api_after_fork': api_after_fork,
     }
 
 

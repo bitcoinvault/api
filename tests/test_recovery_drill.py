@@ -167,6 +167,43 @@ def test_restored_copy_rejects_changed_collection_options(copies):
         verify_restored_copy(source, restored)
 
 
+def test_restored_copy_ignores_collection_and_index_creation_order(copies):
+    source, restored = copies
+    for database, names in ((source, ('alpha', 'beta')), (restored, ('beta', 'alpha'))):
+        for name in names:
+            database.create_collection(name)
+            database.address.create_index(name)
+    verify_restored_copy(source, restored)
+
+
+def test_restored_copy_rejects_reordered_validator_literal(copies):
+    from pymongo.errors import WriteError
+
+    source, restored = copies
+    forward, reverse = {'a': 1, 'b': 2}, {'b': 2, 'a': 1}
+    for database in (source, restored):
+        database.command('collMod', 'address', validator={'pair': {'$eq': forward}})
+    verify_restored_copy(source, restored)
+    restored.command('collMod', 'address', validator={'pair': {'$eq': reverse}})
+    with pytest.raises(RuntimeError, match='application'):
+        verify_restored_copy(source, restored)
+
+    for database, accepted, rejected in ((source, forward, reverse),
+                                         (restored, reverse, forward)):
+        database.address.insert_one({'_id': 'accepted', 'pair': accepted})
+        with pytest.raises(WriteError) as error:
+            database.address.insert_one({'_id': 'rejected', 'pair': rejected})
+        assert error.value.code == 121  # Document failed validation.
+
+
+def test_restored_copy_rejects_reordered_partial_index_literal(copies):
+    source, restored = copies
+    for database, literal in ((source, {'a': 1, 'b': 2}), (restored, {'b': 2, 'a': 1})):
+        database.address.create_index('pair', partialFilterExpression={'pair': {'$eq': literal}})
+    with pytest.raises(RuntimeError, match='application'):
+        verify_restored_copy(source, restored)
+
+
 def test_optimized_python_must_not_skip_fixture_verification():
     root = Path(__file__).resolve().parents[1]
     code = '''
@@ -208,6 +245,37 @@ def test_stopped_worker_check_rejects_state_changed_before_failure(copies, field
     source.cache_state.update_one({'_id': 'blockchain'}, {'$set': {field: True}})
     with pytest.raises(RuntimeError, match='readiness'):
         verify_stopped_state(source, expected)
+
+
+@pytest.mark.parametrize('change,error', [
+    ('no-op', None), ('cache document', 'Persisted cache documents'), ('ready', 'readiness'),
+])
+def test_post_fork_reads_report_persisted_state_not_write_commands(copies, change, error):
+    _, restored = copies
+    restored.cache_state.insert_one({'_id': 'blockchain', 'ready': False})
+    restored.query_cache_v2.insert_one({'_id': 'entry', 'result': 1})
+    expected = application_digest(restored)
+
+    def get_json(route):
+        if route == '/status':
+            return {'height': 1, 'hashrate': 123, 'total_coin_supply': 3.0}
+        assert route == '/nonemptywalletsnumber'
+        if change == 'ready':
+            restored.cache_state.update_one({'_id': 'blockchain'}, {'$set': {'ready': True}})
+        else:
+            value = 2 if change == 'cache document' else 1
+            update = restored.query_cache_v2.update_one({'_id': 'entry'}, {'$set': {'result': value}})
+            assert update.matched_count == 1
+            if change == 'no-op':
+                assert update.modified_count == 0
+        return 1
+
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            recovery_smoke.verify_post_fork_reads(restored, expected, get_json)
+    else:
+        assert recovery_smoke.verify_post_fork_reads(restored, expected, get_json) == (
+            'persisted_cache_documents_unchanged_readiness_false_before_and_after')
 
 
 DOCKER_STUB = '''

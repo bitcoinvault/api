@@ -10,7 +10,9 @@ node, export production data, publish an image or deploy an application.
 2. Run real `mongodump` and `mongorestore` into a different, empty database,
    excluding `cache_state`, `query_cache_v2` and legacy `request_cache`.
 3. Compare application BSON documents, collection options and index definitions
-   with the quiescent source. Independently check the fixture's known balances,
+   with the quiescent source. Collection and index names are sorted for comparison;
+   BSON field order within validator and index operands is preserved. Independently
+   check the fixture's known balances,
    UTXOs and canonical tip. Reject tampered data or restored cache metadata.
 4. Kill an ingestion subprocess with SIGKILL after a block write but before
    address updates. A restart must reject the unfinished batch, without replay
@@ -23,7 +25,9 @@ node, export production data, publish an image or deploy an application.
    preserved, and an unverified restart rejected.
 7. Start actual Gunicorn against the restored database using an owned loopback
    listener. Check known status and wallet-count responses before and after the
-   conflicting tip, without cache writes or readiness certification after failure.
+   conflicting tip. Compare persisted cache documents before and after the
+   post-fork reads; they must match, with readiness false at both checks.
+   These snapshots cannot detect no-op writes or changes reverted between checks.
 
 MongoDB, the dump/restore tools, persisted state and subprocess termination are
 real. The chain data, timing checkpoints and conflicting RPC response are
@@ -74,7 +78,8 @@ and exit code, BSON baseline digest and the resulting recovery JSON/log.
 Successful output must show matching restored documents/indexes, no restored
 cache metadata, rejection of partial-write restart, verification without double
 balances, refusal to restart after a conflicting tip, and correct restored-API
-responses without certifying the failed cache state.
+responses with unchanged persisted cache documents and readiness false before
+and after the post-fork reads.
 
 CI and the scripted cache-guide setup always remove their disposable containers
 and network, on failure as well as success. They do not retain the fixture
