@@ -17,6 +17,7 @@ import requests
 
 
 CACHE_COLLECTIONS = frozenset(('cache_state', 'query_cache_v2', 'request_cache'))
+FIXTURE_INDEX = 'recovery_fixture_height_time'
 PROXY_VARIABLES = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
                    'http_proxy', 'https_proxy', 'all_proxy')
 
@@ -56,7 +57,7 @@ def application_digest(database):
         # Sort names, not their values: BSON field order can change a literal $eq match.
         indexes = {
             index_name: {key: value for key, value in sorted(options.items())
-                         if key not in ('ns', 'v')}
+                         if key != 'ns'}
             for index_name, options in sorted(collection.index_information().items())
         }
         digest.update(BSON.encode({'collection': name,
@@ -290,6 +291,8 @@ def restored_api(database):
 def exercise(source, restored):
     verify_fixture(source, 0)
     verify_restored_copy(source, restored)
+    restored_version = restored.block.index_information()[FIXTURE_INDEX]['v']
+    require(restored_version == 1, 'Restore did not preserve the fixture v1 index')
     verify_fixture(restored, 0)
     baseline = application_digest(source)
 
@@ -333,6 +336,7 @@ def exercise(source, restored):
         'result': 'passed', 'scope': 'synthetic_btcv_update_worker',
         'full_service_lifecycle': 'not_exercised', 'baseline_application_sha256': baseline,
         'backup_bson_options_and_indexes': 'matched', 'cache_metadata_restored': False,
+        'restored_fixture_index_version': restored_version,
         'btcv_alert_metadata': 'preserved_without_balances_or_utxos',
         'partial_write_restart': 'blocked_without_replay',
         'completed_write_restart': 'verified_without_double_balances',
@@ -377,7 +381,7 @@ def main():
             source.command('collMod', 'block', validator={'height': {'$type': 'int'}},
                            validationLevel='strict')
             source.block.create_index([('height', 1), ('time', -1)],
-                                      name='recovery_fixture_height_time')
+                                      name=FIXTURE_INDEX, v=1)
             require(source.query_cache_v2.count_documents({}) > 0, 'Baseline cache was not populated')
             source.request_cache.insert_one({'_id': 'legacy-fixture', 'result': []})
             result = {'result': 'prepared', 'application_sha256': application_digest(source)}

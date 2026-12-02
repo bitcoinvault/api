@@ -137,6 +137,33 @@ def test_restored_copy_rejects_a_missing_application_index(copies):
         verify_restored_copy(source, restored)
 
 
+@pytest.mark.parametrize('restored_version', [1, 2])
+def test_restored_copy_preserves_legacy_index_version(copies, restored_version):
+    from bson.decimal128 import Decimal128
+    from pymongo.errors import WriteError
+
+    source, restored = copies
+    for db, version in ((source, 1), (restored, restored_version)):
+        db.address.create_index('amount', v=version)
+        assert db.address.index_information()['amount_1']['v'] == version
+
+    if restored_version == 1:
+        verify_restored_copy(source, restored)
+    else:
+        with pytest.raises(RuntimeError, match='indexes differ'):
+            verify_restored_copy(source, restored)
+
+    # The same Decimal128 key is legal under v2, but not under v1.
+    for db, version in ((source, 1), (restored, restored_version)):
+        row = {'_id': 'probe', 'amount': Decimal128('1.125')}
+        if version == 1:
+            with pytest.raises(WriteError) as error:
+                db.address.insert_one(row)
+            assert error.value.code == 12  # UnsupportedFormat
+        else:
+            assert db.address.insert_one(row).inserted_id == 'probe'
+
+
 def test_restored_copy_rejects_changed_bson_integer_types(copies):
     from bson.int64 import Int64
 
@@ -376,6 +403,7 @@ def test_shell_uses_local_image_forced_fixture_env_and_application_only_backup()
     assert '--archive=' in dump and '--gzip' in dump
     assert '--nsFrom=api_cache_http_guard_recovery_source.*' in restore
     assert '--nsTo=api_cache_http_guard_recovery_restored.*' in restore
+    assert '--keepIndexVersion' in restore.split()
     assert '--stopOnError' in restore and '--drop' not in restore
     assert 'service_smoke' not in result.stderr
 

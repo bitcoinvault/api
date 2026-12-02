@@ -77,6 +77,6 @@ docker exec api-cache-test-mongo mongodump --host=127.0.0.1 --port=27017 \
   --archive="$archive" --gzip
 docker exec api-cache-test-mongo mongorestore --host=127.0.0.1 --port=27017 \
   --archive="$archive" --gzip --nsInclude="$source_db.*" \
-  --nsFrom="$source_db.*" --nsTo="$restored_db.*" --stopOnError
+  --nsFrom="$source_db.*" --nsTo="$restored_db.*" --keepIndexVersion --stopOnError
 run_phase exercise
 docker exec api-cache-test-mongo rm -- "$archive"

@@ -7,13 +7,17 @@ node, export production data, publish an image or deploy an application.
 ## Verified mechanisms
 
 1. Ingest a known first block into an empty source fixture and populate cache.
-2. Run real `mongodump` and `mongorestore` into a different, empty database,
-   excluding `cache_state`, `query_cache_v2` and legacy `request_cache`.
+2. Dump application data with `mongodump`, excluding `cache_state`,
+   `query_cache_v2` and legacy `request_cache`. Restore into a different,
+   empty database with `mongorestore --keepIndexVersion`. Without that flag
+   the tools can silently rebuild a legacy index using the default version.
 3. Compare application BSON documents, collection options and index definitions
    with the quiescent source. Collection and index names are sorted for comparison;
-   BSON field order within validator and index operands is preserved. Independently
-   check the fixture's known balances,
-   UTXOs and canonical tip. Reject tampered data or restored cache metadata.
+   BSON field order within validator and index operands is preserved. Index
+   comparison includes the format version (`v`) but ignores the renamed
+   database namespace (`ns`). Independently check that the restored compound
+   index is still `v:1`, along with the known balances, UTXOs and canonical tip.
+   Reject tampered data or restored cache metadata.
 4. Kill an ingestion subprocess with SIGKILL after a block write but before
    address updates. A restart must reject the unfinished batch, without replay
    or certifying its generation as ready.
@@ -75,7 +79,8 @@ run or deployment has occurred for an unpublished local branch.
 
 Retain the exact source SHA/tree, image ID, MongoDB/tool versions, test command
 and exit code, BSON baseline digest and the resulting recovery JSON/log.
-Successful output must show matching restored documents/indexes, no restored
+Successful output must show matching restored documents/indexes,
+`restored_fixture_index_version: 1`, no restored
 cache metadata, rejection of partial-write restart, verification without double
 balances, refusal to restart after a conflicting tip, and correct restored-API
 responses with unchanged persisted cache documents and readiness false before
