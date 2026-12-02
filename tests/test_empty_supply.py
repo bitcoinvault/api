@@ -1,5 +1,6 @@
 """Exercise real source methods offline, without MongoDB or driver imports."""
 import ast
+import os
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ def load_definitions(path, names, namespace):
 class EmptySupplyTest(unittest.TestCase):
     def setUp(self):
         self.addresses = Mock()
+        self.addresses._collection.read_preference = 'primary'
         self.addresses._document._meta = {'id_field': 'hash'}
         self.addresses.only.return_value = True
         self.addresses.aggregate.return_value = iter([])
@@ -35,6 +37,9 @@ class EmptySupplyTest(unittest.TestCase):
         # and fail the propagation tests instead of being hidden by a mock.
         db_namespace = {'OperationFailure': OperationFailure}
         load_definitions(ROOT / 'db' / 'db.py', ['execute_query'], db_namespace)
+        cache_namespace = {'os': os, '_generation_or_none': lambda: None,
+                           'ReadPreference': SimpleNamespace(PRIMARY='primary')}
+        load_definitions(ROOT / 'db' / 'query_cache.py', ['execute'], cache_namespace)
         query_namespace = {}
         load_definitions(ROOT / 'db' / 'db_queries.py',
                          ['get_total_coin_supply_query', 'get_highest_block_number_in_db_query'], query_namespace)
@@ -44,6 +49,7 @@ class EmptySupplyTest(unittest.TestCase):
             'db': SimpleNamespace(get_addresses=Mock(return_value=self.addresses),
                                   execute_query=db_namespace['execute_query']),
             'db_queries': SimpleNamespace(**query_namespace),
+            'query_cache': SimpleNamespace(execute=cache_namespace['execute']),
         }
         load_definitions(ROOT / 'blockchain' / 'blockchain_analyzer.py', ['BlockchainAnalyzer'], namespace)
         self.analyzer = namespace['BlockchainAnalyzer'](addresses=self.addresses)
@@ -51,7 +57,7 @@ class EmptySupplyTest(unittest.TestCase):
     def test_empty_addresses_return_zero(self):
         self.addresses.only.return_value = False
         self.assertEqual(self.analyzer.total_coin_supply(), 0)
-        self.addresses.aggregate.assert_called_once_with(*self.pipeline)
+        self.addresses.aggregate.assert_called_once_with(self.pipeline)
 
     def test_unconfigured_blockchain_returns_default_height(self):
         self.assertEqual(self.analyzer.max_block_number(), -1)
@@ -60,7 +66,7 @@ class EmptySupplyTest(unittest.TestCase):
         total = Decimal('300.125')
         self.addresses.aggregate.return_value = iter([{'total_coin_supply': total}])
         self.assertIs(self.analyzer.total_coin_supply(), total)
-        self.addresses.aggregate.assert_called_once_with(*self.pipeline)
+        self.addresses.aggregate.assert_called_once_with(self.pipeline)
 
     def test_successful_zero_sum_is_preserved(self):
         total = Decimal('0')
@@ -78,7 +84,7 @@ class EmptySupplyTest(unittest.TestCase):
         with self.assertRaises(type(error)) as raised:
             self.analyzer.total_coin_supply()
         self.assertIs(raised.exception, error)
-        self.addresses.aggregate.assert_called_once_with(*self.pipeline)
+        self.addresses.aggregate.assert_called_once_with(self.pipeline)
 
     def test_operation_failure_propagates(self):
         self.assert_failure_propagates(OperationFailure('aggregation failed'))
@@ -98,7 +104,7 @@ class EmptySupplyTest(unittest.TestCase):
         self.assertEqual(self.analyzer.richest_wallets(), [])
         self.addresses.order_by.assert_called_once_with('-balance')
         self.addresses.order_by.return_value.limit.assert_called_once_with(20)
-        self.addresses.aggregate.assert_called_once_with(*self.pipeline)
+        self.addresses.aggregate.assert_called_once_with(self.pipeline)
 
 
 if __name__ == '__main__':

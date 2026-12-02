@@ -379,7 +379,8 @@ class VaultPlannerTest(unittest.TestCase):
         import daemon
         tip = {"_id": hid(101), "height": 1}
         canonical = {0: REGTEST, 1: tip["_id"]}.__getitem__
-        with patch.object(daemon, "get_block_hash", side_effect=canonical) as lookup, \
+        with patch.object(daemon.query_cache, "enter_journal_mode"), \
+                patch.object(daemon, "get_block_hash", side_effect=canonical) as lookup, \
                 patch.object(daemon, "get_block_count", return_value=3), \
                 patch.object(daemon, "get_block", side_effect=lambda h: block(h, "settle")), \
                 patch.object(journal, "apply_pending", return_value=False), \
@@ -394,7 +395,8 @@ class VaultPlannerTest(unittest.TestCase):
 
     def test_daemon_rejects_unknown_genesis_before_pending_replay_can_proceed(self):
         import daemon
-        with patch.object(daemon, "get_block_hash", return_value=hid(999)) as lookup, \
+        with patch.object(daemon.query_cache, "enter_journal_mode"), \
+                patch.object(daemon, "get_block_hash", return_value=hid(999)) as lookup, \
                 patch.object(journal, "apply_pending", side_effect=lambda check_hash: check_hash(222)), \
                 patch.object(journal, "ingest_block") as ingest:
             with self.assertRaisesRegex(ValueError, "unknown BTCV Core genesis"):

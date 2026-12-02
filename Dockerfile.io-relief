@@ -4,6 +4,7 @@ COPY src/db/reader_index.py /app/db/reader_index.py
 COPY src/daemon.py /app/daemon.py
 COPY src/db/db.py /app/db/db.py
 COPY src/db/models.py /app/db/models.py
+COPY src/db/query_cache.py /app/db/query_cache.py
 COPY src/db/block_recovery.py /app/db/block_recovery.py
 COPY src/blockchain/blockchain_analyzer.py /app/blockchain/blockchain_analyzer.py
 COPY src/blockchain/rpc.py /app/blockchain/rpc.py

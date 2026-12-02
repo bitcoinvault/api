@@ -99,7 +99,8 @@ def main():
                   "exec python -B " + tests)
         proc = subprocess.run(cli + ["run", "-i", "--pull=never", "--name", app, "--network", net,
                               "--label", label, "--read-only", "--tmpfs", "/tmp:rw,size=64m",
-                              "-e", "DAEMON_RECOVERY_TEST_MONGO=recovery-mongo", "-e", "PYTHONPATH=/tmp/recovery/src",
+                              "-e", "DAEMON_RECOVERY_TEST_MONGO=recovery-mongo",
+                              "-e", "DAEMON_RECOVERY_TEST_SOURCE=" + args.source, "-e", "PYTHONPATH=/tmp/recovery/src",
                               "--entrypoint", "sh", runtime, "-ec", script], input=payload, env=env, timeout=180)
         return proc.returncode
     finally:

@@ -116,6 +116,8 @@ def child(name, tip, fault):
 
         daemon.block_recovery.decode_raw_transaction = decode
     daemon.try_to_connect()
+    if os.environ.get('DAEMON_RECOVERY_TEST_SOURCE', 'worktree') == 'worktree':
+        daemon.prepare_writer()
     daemon.update_analyzer()
     with patch.object(Collection, "bulk_write", bulk), patch.object(Collection, "insert_one", insert):
         try:
