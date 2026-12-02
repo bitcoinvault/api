@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 
 from mongoengine.errors import NotUniqueError
 from pymongo.errors import OperationFailure
@@ -7,7 +8,7 @@ from pymongo.errors import OperationFailure
 from db.db_utils import create_address, create_block, create_utxo, set_insert_or_update_time
 from db.models import Address, Block, RequestCache, UTXO
 from db import query_cache
-from blockchain.rpc import RPCError, get_raw_transaction
+from blockchain.rpc import RPCError, decode_script, get_raw_transaction
 
 # logging.basicConfig(level=logging.DEBUG, filename="blockchain.log", format='%(asctime)s %(levelname)-8s %(message)s',
 #                     datefmt='%d-%m-%Y %H:%M:%S')
@@ -83,6 +84,51 @@ def insert_address(address):
         logging.debug('Updated address(' + str(address.hash) + ') in database')
 
 
+def _has_indexed_destination(script):
+    """Classify a verbose BTCV Core script before create_block drops its bytes."""
+    if not isinstance(script, dict) or 'address' in script:
+        raise RPCError('RPC returned an invalid output destination descriptor')
+    kind, raw = script.get('type'), script.get('hex')
+    addresses = script.get('addresses', [])
+    if (not isinstance(raw, str) or re.fullmatch('[0-9a-f]*', raw) is None
+            or len(raw) % 2 or not isinstance(addresses, list)):
+        raise RPCError('RPC returned an invalid output script or address list')
+    if not addresses:
+        # OP_RETURN has no spendable destination, including coinbase commitments.
+        if kind == 'nulldata' and raw.startswith('6a'):
+            return False
+        if kind == 'nonstandard':
+            # Use Core's solver on the bytes, not a second copy of the label.
+            # decodescript.p2sh and .segwit describe wrappers, not this output.
+            decoded = decode_script(raw)
+            if (isinstance(decoded, dict) and decoded.get('type') == kind
+                    and decoded.get('addresses', []) == [] and 'address' not in decoded):
+                return False
+        raise RPCError('RPC did not prove the output was untracked')
+
+    if (len(addresses) != 1 or not isinstance(addresses[0], str) or not addresses[0].strip()
+            or not raw or raw.startswith('6a')):
+        raise RPCError('RPC returned an unsupported output destination')
+    if kind in ('pubkey', 'pubkeyhash', 'scripthash', 'witness_v0_keyhash',
+                'witness_v0_scripthash', 'witness_unknown'):
+        return True
+    if kind in ('multisig', 'vaultalert', 'vaultinstant'):
+        # A partial address list cannot turn a multi-destination script into one owner.
+        decoded = decode_script(raw)
+        if isinstance(decoded, dict) and decoded.get('type') == kind and decoded.get('addresses') == addresses:
+            return True
+    raise RPCError('RPC did not prove a supported output destination')
+
+
+def _ordered_outputs(transaction):
+    outputs = transaction.get('vout')
+    if (not isinstance(outputs, list) or not outputs
+            or any(not isinstance(out, dict) or type(out.get('n')) is not int
+                   or out['n'] != i for i, out in enumerate(outputs))):
+        raise RPCError('RPC returned missing or unordered transaction outputs')
+    return outputs
+
+
 def insert_block(block, new_utxos, del_utxos):
     previous_transactions = {}
 
@@ -92,24 +138,10 @@ def insert_block(block, new_utxos, del_utxos):
         transaction = previous_transactions[txid]
         if not isinstance(transaction, dict) or transaction.get('txid') != txid:
             raise RPCError('RPC could not verify the missing input transaction')
-        outputs = transaction.get('vout')
-        if not isinstance(outputs, list):
-            raise RPCError('RPC returned invalid previous outputs')
-        if (type(output_number) is not int or not 0 <= output_number < len(outputs)
-                or any(not isinstance(output, dict) or type(output.get('n')) is not int
-                       or output['n'] != n for n, output in enumerate(outputs))):
+        outputs = _ordered_outputs(transaction)
+        if type(output_number) is not int or not 0 <= output_number < len(outputs):
             raise RPCError('RPC could not verify the missing previous output')
-        script = outputs[output_number].get('scriptPubKey')
-        if not isinstance(script, dict):
-            raise RPCError('RPC returned an invalid previous output script')
-        if script.get('addresses') or 'address' in script:
-            return False
-        # The OP_TRUE fixture is spendable but has no address to index. A
-        # standard or unrecognised script with missing addresses is not proof.
-        if (script.get('addresses', []) == [] and script.get('type') == 'nonstandard'
-                and script.get('hex') == '51'):
-            return True
-        raise RPCError('RPC did not prove the previous output was untracked')
+        return not _has_indexed_destination(outputs[output_number].get('scriptPubKey'))
 
     def _parse_inputs(txid, vin, utxo, new_utxo, del_utxo):
         for inp in vin:
@@ -141,12 +173,8 @@ def insert_block(block, new_utxos, del_utxos):
             out_addresses = out.scriptPubKey.addresses
             if out_addresses == []:
                 continue
-            out_addr_len = len(out_addresses)
-            if out_addr_len != 1:
-                exception_string = "Bad address length: " + out_addr_len + " txid: " + str(txid)
-                raise BaseException(exception_string)
             out_n = out.n
-            out_addr = out_addresses[0]
+            out_addr, = out_addresses
             tx_key = txid + str(out_n)
             db_utxo = create_utxo(tx_key, out_addr, out.value)
             if not utxo(id=db_utxo.id):
@@ -171,6 +199,11 @@ def insert_block(block, new_utxos, del_utxos):
     if Block.objects(hash=block['hash']):
         return
 
+    # Validate all accounting outputs before stripping metadata or mutating UTXOs.
+    # atx is stored as alert metadata, not credited by the legacy writer.
+    for tx in block['tx']:
+        for out in _ordered_outputs(tx):
+            _has_indexed_destination(out.get('scriptPubKey'))
     db_block = create_block(block)
     _before_insert_block(db_block, new_utxos, del_utxos)
     set_insert_or_update_time(db_block)

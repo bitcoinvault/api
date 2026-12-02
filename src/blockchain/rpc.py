@@ -43,6 +43,10 @@ def get_raw_transaction(txid):
     return RPC('getrawtransaction', [txid, True]).execute()
 
 
+def decode_script(script_hex):
+    return RPC('decodescript', [script_hex]).execute()
+
+
 def decode_raw_transaction(raw_hex):
     # Ask the same Core/network to derive outpoints, amounts and destination addresses.
     try:
