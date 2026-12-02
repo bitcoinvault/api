@@ -50,16 +50,29 @@ against concurrent journal writers, snapshot isolation or an online cutover.
 data instead of continuing with potentially inconsistent statistics. Accept this
 behavior and establish a recovery procedure before deploying.
 
-Missing input UTXOs are not ignored blindly. The daemon asks the node for the
-source transaction and skips only an output whose decoded script proves it had
-no supported address. A missing tracked output remains an integrity error.
-This fallback requires verbose `getrawtransaction` access; the node needs an enabled
-transaction index. Verify verbose lookup capability before deployment.
+The legacy writer checks every regular transaction's output descriptors before
+stripping script metadata or modifying that block's UTXOs. A single-destination
+script without its address stops the batch unready. Ordinary single-address
+outputs and addressless `nulldata` beginning with OP_RETURN need no extra RPC.
+For addressless `nonstandard` scripts, Core must independently classify the
+script bytes with `decodescript`; wrapper addresses in that reply do not belong
+to the output. A multisig or vault script claiming a single destination must
+decode to that same single destination. Multiple destinations remain unsupported.
+
+A missing input UTXO uses the same rule on the exact output from verbose
+`getrawtransaction` (requires a transaction index). A missing tracked UTXO,
+incomplete descriptor, or unavailable lookup stops ingestion. Verify both RPC
+methods before deployment. No skip-marker collection, history scan, or
+backfill is required for intentionally unindexed outputs from older writers.
 
 The `writes_complete` marker distinguishes a completed batch awaiting RPC
-verification from an interrupted batch. Only the former can resume automatically,
-and only if the stored height/hash still matches the recorded tip and the node.
-Do not set this marker manually to bypass a failed write.
+verification from an interrupted batch. Only the former can resume automatically:
+the generation token must come from an output-checking writer, and the stored
+height/hash must still match the recorded tip and the node. Stop the old writer
+before upgrading. A pre-upgrade unready batch needs verified recovery; do not
+edit its token or readiness flags. An already-ready database is not audited by
+this change. Start from a trusted checkpoint; if earlier outputs may have been
+omitted, verify or rebuild the index separately before serving it.
 
 A missing or unready marker makes API queries bypass the cache. This does not
 repair underlying data: reads during an update retain the existing uncached

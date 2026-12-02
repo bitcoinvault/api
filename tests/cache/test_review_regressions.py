@@ -10,10 +10,14 @@ from db.models import Address, Block, CacheState, UTXO
 from test_daemon_cache import daemon
 
 
+P2PKH = '76a914' + '42' * 20 + '88ac'
+
+
 def transaction(txid, inputs, addresses):
     return {'txid': txid, 'hash': txid, 'vin': inputs,
             'vout': [{'n': 0, 'value': 2, 'scriptPubKey': {
-                'addresses': addresses, 'hex': '51', 'type': 'nonstandard',
+                'addresses': addresses, 'hex': P2PKH if addresses else '51',
+                'type': 'pubkeyhash' if addresses else 'nonstandard',
             }}]}
 
 
@@ -23,8 +27,12 @@ def block(height, transactions):
             'time': height, 'difficulty': 1, 'tx': transactions}
 
 
-def test_spending_an_intentionally_untracked_output_completes_ingestion(daemon, monkeypatch):
+@pytest.mark.parametrize('script_hex', ['51', '52', '535493'])
+def test_spending_an_intentionally_untracked_output_completes_ingestion(daemon, monkeypatch, script_hex):
     origin = transaction('untracked', [{'coinbase': '00'}], [])
+    origin['vout'][0]['scriptPubKey']['hex'] = script_hex
+    decoded = Mock(return_value={'type': 'nonstandard', 'p2sh': 'not-the-destination'})
+    monkeypatch.setattr(db, 'decode_script', decoded)
     previous = Mock(return_value=deepcopy(origin))
     db.insert_block(block(11, [origin]), {}, {})
     daemon.update_analyzer()
@@ -42,6 +50,98 @@ def test_spending_an_intentionally_untracked_output_completes_ingestion(daemon, 
     assert Address.objects.get(hash='address-one').balance == 7
     assert UTXO.objects(id='untracked0').first() is None
     previous.assert_called_once_with('untracked')
+    assert [call[0] for call in decoded.call_args_list] == [(script_hex,), (script_hex,)]
+
+
+@pytest.mark.parametrize('script', [
+    {'hex': P2PKH, 'type': 'pubkeyhash'},
+    {'hex': P2PKH, 'type': 'pubkeyhash', 'addresses': []},
+    {'hex': P2PKH, 'type': 'nonstandard'},
+    {'hex': '6a', 'type': 'nulldata', 'addresses': None},
+    {'type': 'nonstandard'},
+    {'hex': 'xy', 'type': 'nonstandard'},
+    {'hex': P2PKH, 'type': 'pubkeyhash', 'addresses': ['']},
+])
+def test_unresolved_output_cannot_advance_tip_or_certify_supply(daemon, monkeypatch, script):
+    incoming = transaction('fund', [{'coinbase': '00'}], ['recipient'])
+    incoming['vout'].append({'n': 1, 'value': 2, 'scriptPubKey': script})
+    solver_results = {P2PKH: {'type': 'pubkeyhash', 'addresses': ['recipient']}}
+    monkeypatch.setattr(db, 'decode_script', solver_results.__getitem__)
+    monkeypatch.setattr(daemon, 'get_block_count', lambda: 11)
+    monkeypatch.setattr(daemon, 'get_block', lambda h: block(h, [incoming]))
+    with pytest.raises(rpc.RPCError):
+        daemon.update_blockchain()
+    assert Block.objects.order_by('-height').first().height == 10
+    assert UTXO.objects.count() == 0
+    assert Address.objects(hash='recipient').first() is None
+    assert daemon.analyzer.total_coin_supply() == 7
+    assert query_cache.get_generation() is None
+    with pytest.raises(RuntimeError, match='unfinished'):
+        daemon.update_blockchain()
+
+
+def test_historical_unindexed_spend_needs_no_new_marker(daemon, monkeypatch):
+    # Pre-upgrade Block rows have already lost script type/bytes; no UTXO was stored.
+    origin = transaction('old-output', [{'coinbase': '00'}], [])
+    origin['vout'][0]['scriptPubKey'] = {'type': 'nonstandard', 'hex': '52'}
+    stored = db.create_block(block(11, [deepcopy(origin)]))
+    db.set_insert_or_update_time(stored)
+    stored.save()
+    monkeypatch.setattr(db, 'get_raw_transaction', lambda txid: origin)
+    monkeypatch.setattr(db, 'decode_script', {'52': {'type': 'nonstandard'}}.__getitem__)
+    monkeypatch.setattr(daemon, 'get_block_count', lambda: 12)
+    monkeypatch.setattr(daemon, 'get_block', lambda h: block(h, [
+        transaction('spend', [{'txid': 'old-output', 'vout': 0}], ['recipient']),
+    ]))
+    daemon.update_blockchain()
+    assert UTXO.objects.get(id='spend0').address == 'recipient'
+    assert daemon.analyzer.total_coin_supply() == 9
+    assert query_cache.get_generation() not in (None, 'initial')
+
+
+def test_pre_upgrade_completed_batch_is_not_certified_by_new_writer(daemon, clean_database, monkeypatch):
+    monkeypatch.setattr(daemon, 'get_block_count', lambda: 10)
+    clean_database.cache_state.update_one({'_id': 'blockchain'}, {'$set': {
+        'ready': False, 'writes_complete': True, 'verification_height': 10,
+        'verification_hash': 'block-10', 'generation': '0' * 32,
+    }})
+    with pytest.raises(RuntimeError, match='verified recovery'):
+        daemon.update_blockchain()
+    assert query_cache.get_generation() is None
+
+
+def test_common_outputs_need_no_extra_rpc(daemon, monkeypatch):
+    tx = transaction('reward', [{'coinbase': '00'}], ['recipient'])
+    tx['vout'].append({'n': 1, 'value': 0, 'scriptPubKey': {'type': 'nulldata', 'hex': '6a0100'}})
+    monkeypatch.setattr(daemon, 'get_block_count', lambda: 11)
+    monkeypatch.setattr(daemon, 'get_block', lambda h: block(h, [tx]))
+    # Outbound RPC is forbidden by the cache suite's autouse fixture.
+    daemon.update_blockchain()
+    assert query_cache.get_generation() not in (None, 'initial')
+    assert UTXO.objects(id='reward1').count() == 0
+    assert daemon.analyzer.total_coin_supply() == 9
+
+
+@pytest.mark.parametrize('decoded', [None, {}, {'type': 'pubkeyhash'},
+                                    {'type': 'nonstandard', 'addresses': ['observed']}])
+def test_ambiguous_solver_result_is_not_a_skip(monkeypatch, decoded):
+    monkeypatch.setattr(db, 'decode_script', lambda raw: decoded)
+    with pytest.raises(rpc.RPCError):
+        db._has_indexed_destination({'hex': '52', 'type': 'nonstandard'})
+
+
+@pytest.mark.parametrize('expected', [['first'], ['first', 'second']])
+def test_single_advertised_multisig_destination_requires_complete_decode(monkeypatch, expected):
+    key = '02' + '11' * 32
+    script = {'hex': '5121' + key + '51ae', 'type': 'multisig', 'addresses': ['first']}
+    decode = Mock(return_value={'type': 'multisig', 'addresses': expected})
+    monkeypatch.setattr(db, 'decode_script', decode)
+    if expected == ['first']:
+        assert db._has_indexed_destination(script)
+    else:
+        with pytest.raises(rpc.RPCError):
+            db._has_indexed_destination(script)
+    decode.assert_called_once_with(script['hex'])
 
 
 def test_missing_tracked_output_is_still_an_error(daemon, monkeypatch):
@@ -63,6 +163,8 @@ def test_incomplete_prevout_cannot_certify_balances(daemon, monkeypatch, script_
         'type': script_type, 'hex': script_hex,
     }}]}
     monkeypatch.setattr(db, 'get_raw_transaction', lambda txid: previous)
+    solver_results = {P2PKH: {'type': 'pubkeyhash', 'addresses': ['address-one']}}
+    monkeypatch.setattr(db, 'decode_script', solver_results.__getitem__)
     monkeypatch.setattr(daemon, 'get_block_count', lambda: 11)
     monkeypatch.setattr(daemon, 'get_block', lambda height: block(height, [
         transaction('spend', [{'txid': 'missing', 'vout': 0}], ['recipient']),
@@ -214,6 +316,7 @@ def test_rpc_does_not_include_credentials_in_transport_errors(monkeypatch):
     ('get_block_count', None, 10),
     ('get_hashrate', None, 123),
     ('get_raw_transaction', 'tx-1', {'txid': 'tx-1', 'vout': []}),
+    ('decode_script', '52', {'type': 'nonstandard'}),
 ])
 def test_valid_rpc_results_keep_their_contract(monkeypatch, method, argument, result):
     response = Mock()

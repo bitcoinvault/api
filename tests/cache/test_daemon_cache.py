@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from db import db, query_cache
-from db.models import Address, Block, Tx, UTXO, Vin
+from db.models import Address, Block, Tx, UTXO
 from mongoengine.errors import NotUniqueError
 
 
@@ -89,17 +89,15 @@ def test_reorg_during_sync_does_not_publish(daemon, monkeypatch):
 
 
 def test_missing_utxo_is_not_silently_ignored(chain_data, monkeypatch):
+    script = {'addresses': ['address-one'], 'type': 'pubkeyhash', 'hex': '76a914' + '42' * 20 + '88ac'}
     monkeypatch.setattr(db, 'get_raw_transaction', lambda txid: {
-        'txid': txid, 'vout': [{'n': 0, 'scriptPubKey': {'addresses': ['address-one']}}],
+        'txid': txid, 'vout': [{'n': 0, 'scriptPubKey': script}],
     })
-    transaction = Tx(txid='test-tx', vin=[Vin(txid='missing', vout=0)])
-    if 'hash' in Tx._fields:
-        transaction.hash = 'test-tx'
-    block = Block(hash='bad-block', height=11, time=1, difficulty=1,
-                  insert_time=1, update_time=1, tx=[transaction])
-    monkeypatch.setattr(db, 'create_block', lambda incoming: block)
     with pytest.raises(UTXO.DoesNotExist):
-        db.insert_block({'hash': 'bad-block'}, {}, {})
+        db.insert_block({'hash': 'bad-block', 'height': 11, 'time': 1, 'difficulty': 1, 'tx': [{
+            'txid': 'test-tx', 'hash': 'test-tx', 'vin': [{'txid': 'missing', 'vout': 0}],
+            'vout': [{'n': 0, 'value': 2, 'scriptPubKey': dict(script)}],
+        }]}, {}, {})
     assert Block.objects(hash='bad-block').first() is None
 
 
@@ -161,6 +159,7 @@ def test_real_coinbase_and_spend_update_balances_before_cache_publication(daemon
             'vin': [{'coinbase': '00'}] if number == 11 else [{'txid': 'tx-11', 'vout': 0}],
             'vout': [{'n': 0, 'value': 2, 'scriptPubKey': {
                 'addresses': ['address-one' if number == 11 else 'address-two'],
+                'hex': '76a914' + '42' * 20 + '88ac', 'type': 'pubkeyhash',
             }}],
         }
         if 'hash' in Tx._fields:

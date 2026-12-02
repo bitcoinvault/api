@@ -16,6 +16,7 @@ from db.models import CacheState, QueryCacheEntry
 CACHE_TTL_SECONDS = 3600
 STATE_ID = 'blockchain'
 JOURNAL_GENERATION = 'journal-bypass'
+CHECKED_OUTPUTS_PREFIX = 'outputs-v1:'
 
 
 def _mode_state():
@@ -59,8 +60,9 @@ def leave_journal_mode():
 
 def get_update_state():
     state = CacheState.objects(id=STATE_ID).first()
-    if state is not None and not state.ready and not state.writes_complete:
-        raise RuntimeError('An unfinished blockchain update requires verified recovery')
+    if state is not None and not state.ready:
+        if not state.writes_complete or not state.generation.startswith(CHECKED_OUTPUTS_PREFIX):
+            raise RuntimeError('An unfinished or pre-upgrade blockchain update requires verified recovery')
     return state
 
 
@@ -90,7 +92,8 @@ def _writing_state(generation):
 
 def try_begin_update(expected_generation):
     """Acquire exactly the observed ready generation (None means no state document)."""
-    generation = uuid.uuid4().hex
+    # A pending token from an older writer cannot attest to output validation.
+    generation = CHECKED_OUTPUTS_PREFIX + uuid.uuid4().hex
     if expected_generation is None:
         try:
             CacheState(id=STATE_ID, generation=generation, ready=False).save(force_insert=True)

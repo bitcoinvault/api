@@ -8,11 +8,11 @@ def transaction(txid, inputs, outputs):
 
 
 ORIGIN = transaction('origin', [{'coinbase': '00'}], [
-    {'n': 0, 'value': 2, 'scriptPubKey': {'addresses': ['sender'], 'hex': '51', 'type': 'pubkeyhash'}},
+    {'n': 0, 'value': 2, 'scriptPubKey': {'addresses': ['sender'], 'hex': '76a914' + '11' * 20 + '88ac', 'type': 'pubkeyhash'}},
     {'n': 1, 'value': 1, 'scriptPubKey': {'hex': '51', 'type': 'nonstandard'}},
 ])
 SPEND = transaction('spend', [{'txid': 'origin', 'vout': 0}, {'txid': 'origin', 'vout': 1}], [
-    {'n': 0, 'value': 3, 'scriptPubKey': {'addresses': ['recipient'], 'hex': '51', 'type': 'pubkeyhash'}},
+    {'n': 0, 'value': 3, 'scriptPubKey': {'addresses': ['recipient'], 'hex': '76a914' + '22' * 20 + '88ac', 'type': 'pubkeyhash'}},
 ])
 
 
@@ -47,6 +47,8 @@ class Handler(BaseHTTPRequestHandler):
             result = BLOCKS[int(params[0][-1])]
         elif method == 'getrawtransaction' and params and params[0] in ('origin', 'spend'):
             result = ORIGIN if params[0] == 'origin' else SPEND
+        elif method == 'decodescript' and params == ['51']:
+            result = {'type': 'nonstandard', 'asm': '1'}
         else:
             self.send_error(400)
             return
