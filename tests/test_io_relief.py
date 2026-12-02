@@ -32,7 +32,9 @@ class WarmIngestTest(unittest.TestCase):
         analyzer = Mock()
         analyzer.max_block_number.return_value = 10
 
-        def insert(block, new, deleted):
+        def insert(block, new, deleted, before_write=None):
+            if before_write is not None:
+                before_write()
             block = block['height']
             events.append(('insert', block))
             analyzer.max_block_number.return_value = block
@@ -59,6 +61,7 @@ class WarmIngestTest(unittest.TestCase):
             'os': os, 'analyzer': analyzer, 'get_block_count': lambda: count,
             '_verify_stored_tip': tip, 'query_cache': cache, 'RPCError': RuntimeError,
             '_NonCanonicalTip': ValueError, '_PollReadError': RuntimeError,
+            'BlockLookupError': ConnectionError, '_GenerationLost': LookupError,
             'get_block': lambda i: dict(height=i, hash=str(i), previousblockhash=str(i-1)),
             'insert_block': insert,
             'update_analyzer': lambda: events.append(('update_analyzer',)),

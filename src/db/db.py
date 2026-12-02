@@ -84,6 +84,17 @@ def insert_address(address):
         logging.debug('Updated address(' + str(address.hash) + ') in database')
 
 
+class BlockLookupError(RPCError):
+    """A Core lookup failed, rather than returning an unverified destination."""
+
+
+def _block_lookup(function, argument):
+    try:
+        return function(argument)
+    except RPCError as error:
+        raise BlockLookupError(str(error)) from error
+
+
 def _has_indexed_destination(script):
     """Classify a verbose BTCV Core script before create_block drops its bytes."""
     if not isinstance(script, dict) or 'address' in script:
@@ -100,7 +111,7 @@ def _has_indexed_destination(script):
         if kind == 'nonstandard':
             # Use Core's solver on the bytes, not a second copy of the label.
             # decodescript.p2sh and .segwit describe wrappers, not this output.
-            decoded = decode_script(raw)
+            decoded = _block_lookup(decode_script, raw)
             if (isinstance(decoded, dict) and decoded.get('type') == kind
                     and decoded.get('addresses', []) == [] and 'address' not in decoded):
                 return False
@@ -114,7 +125,7 @@ def _has_indexed_destination(script):
         return True
     if kind in ('multisig', 'vaultalert', 'vaultinstant'):
         # A partial address list cannot turn a multi-destination script into one owner.
-        decoded = decode_script(raw)
+        decoded = _block_lookup(decode_script, raw)
         if isinstance(decoded, dict) and decoded.get('type') == kind and decoded.get('addresses') == addresses:
             return True
     raise RPCError('RPC did not prove a supported output destination')
@@ -129,12 +140,18 @@ def _ordered_outputs(transaction):
     return outputs
 
 
-def insert_block(block, new_utxos, del_utxos):
+def insert_block(block, new_utxos, del_utxos, before_write=None):
     previous_transactions = {}
+
+    def begin_writes():
+        nonlocal before_write
+        if before_write is not None:
+            before_write()
+            before_write = None
 
     def _is_untracked_output(txid, output_number):
         if txid not in previous_transactions:
-            previous_transactions[txid] = get_raw_transaction(txid)
+            previous_transactions[txid] = _block_lookup(get_raw_transaction, txid)
         transaction = previous_transactions[txid]
         if not isinstance(transaction, dict) or transaction.get('txid') != txid:
             raise RPCError('RPC could not verify the missing input transaction')
@@ -162,6 +179,7 @@ def insert_block(block, new_utxos, del_utxos):
                     del new_utxo[db_utxo.id]
                 else:
                     del_utxo[db_utxo.id] = db_utxo
+                begin_writes()
                 db_utxo.delete()
                 logging.debug('Deleted utxo: ' + db_utxo.to_json())
             except Exception as e:
@@ -180,6 +198,7 @@ def insert_block(block, new_utxos, del_utxos):
             if not utxo(id=db_utxo.id):
                 set_insert_or_update_time(db_utxo)
                 try:
+                    begin_writes()
                     db_utxo.save(force_insert=True)
                     new_utxo[db_utxo.id] = db_utxo
                     logging.debug('Added utxo: ' + db_utxo.to_json())
@@ -188,6 +207,7 @@ def insert_block(block, new_utxos, del_utxos):
                     raise
             if not get_address(out_addr):
                 address = create_address(out_addr, 0)
+                begin_writes()
                 insert_address(address)
 
     def _before_insert_block(block, new_utxos, del_utxos):
@@ -208,6 +228,7 @@ def insert_block(block, new_utxos, del_utxos):
     _before_insert_block(db_block, new_utxos, del_utxos)
     set_insert_or_update_time(db_block)
     try:
+        begin_writes()
         db_block.save(force_insert=True)
         logging.debug('Added block(' + str(db_block.height) + ') to database')
     except NotUniqueError as e:

@@ -17,12 +17,22 @@ def save_tip(block):
           insert_time=1, update_time=1).save()
 
 
+def insert_tip(block, new, deleted, before_write):
+    before_write()
+    save_tip(block)
+
+
 def state():
     return CacheState.objects.get(id=query_cache.STATE_ID).to_mongo()
 
 
 def forbid_poll_writes(daemon, monkeypatch):
-    for name in ('insert_block', 'update_addresses', 'update_analyzer'):
+    def forbidden_insert(block, new, deleted, before_write):
+        before_write()
+        pytest.fail('losing poll reached its first mutation')
+
+    monkeypatch.setattr(daemon, 'insert_block', forbidden_insert)
+    for name in ('update_addresses', 'update_analyzer'):
         monkeypatch.setattr(daemon, name, Mock(side_effect=AssertionError(name)))
     monkeypatch.setattr(daemon.analyzer, 'piechart_data',
                         Mock(side_effect=AssertionError('must not warm the cache')))
@@ -39,7 +49,7 @@ def test_next_height_and_parent_come_from_one_tip(daemon, monkeypatch, empty_cha
     monkeypatch.setattr(daemon.analyzer, 'max_block_number', lambda: 100)
     monkeypatch.setattr(daemon, 'get_block_count', lambda: height)
     monkeypatch.setattr(daemon, 'get_block', fetch)
-    monkeypatch.setattr(daemon, 'insert_block', lambda block, *_: save_tip(block))
+    monkeypatch.setattr(daemon, 'insert_block', insert_tip)
 
     daemon.update_blockchain()
     published = query_cache.get_generation()
@@ -63,7 +73,7 @@ def test_late_poll_does_not_take_or_invalidate_winners_generation(
         with monkeypatch.context() as active:
             active.setattr(daemon, 'get_block_hash', lambda h: candidate(h)['hash'])
             active.setattr(daemon, 'get_block', candidate)
-            active.setattr(daemon, 'insert_block', lambda block, *_: save_tip(block))
+            active.setattr(daemon, 'insert_block', insert_tip)
             active.setattr(daemon, 'update_analyzer', lambda: None)
             active.setattr(daemon, 'update_addresses', lambda *_: Address.objects.update(inc__balance=2))
             active.setattr(daemon.analyzer, 'piechart_data', lambda *_: [])
@@ -170,7 +180,7 @@ def test_rpc_failure_after_own_insert_stops_for_recovery(daemon, monkeypatch):
 
     monkeypatch.setattr(daemon, 'get_block_count', lambda: 12)
     monkeypatch.setattr(daemon, 'get_block', fetch)
-    monkeypatch.setattr(daemon, 'insert_block', lambda block, *_: save_tip(block))
+    monkeypatch.setattr(daemon, 'insert_block', insert_tip)
     monkeypatch.setattr(daemon, 'try_to_connect', lambda: None)
     monkeypatch.setattr(daemon, 'sleep', Mock(side_effect=AssertionError('must stop')))
     with pytest.raises(RuntimeError, match='unfinished'):

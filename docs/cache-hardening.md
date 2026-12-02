@@ -60,10 +60,13 @@ to the output. A multisig or vault script claiming a single destination must
 decode to that same single destination. Multiple destinations remain unsupported.
 
 A missing input UTXO uses the same rule on the exact output from verbose
-`getrawtransaction` (requires a transaction index). A missing tracked UTXO,
-incomplete descriptor, or unavailable lookup stops ingestion. Verify both RPC
-methods before deployment. No skip-marker collection, history scan, or
-backfill is required for intentionally unindexed outputs from older writers.
+`getrawtransaction` (requires a transaction index). A missing tracked UTXO
+or an incomplete descriptor stops the batch unready. If either RPC lookup
+fails before the batch's first application write, the daemon leaves the
+previous cache generation untouched and retries on the next poll. After the
+writer has claimed the generation, a lookup failure instead requires verified
+recovery. Verify both RPC methods before deployment. Intentionally unindexed
+outputs from older writers need no skip-marker collection, history scan, or backfill.
 
 The `writes_complete` marker distinguishes a completed batch awaiting RPC
 verification from an interrupted batch. Only the former can resume automatically:

@@ -8,7 +8,8 @@ from mongoengine import connect
 from blockchain.blockchain_analyzer import BlockchainAnalyzer
 from blockchain.rpc import RPCError, get_block, get_block_count, get_block_hash
 from db import block_recovery
-from db.db import get_db_uri, get_address, get_addresses, get_blockchain, get_utxos, insert_address, insert_block
+from db.db import (BlockLookupError, get_db_uri, get_address, get_addresses,
+                   get_blockchain, get_utxos, insert_address, insert_block)
 from db import query_cache
 
 # logging.basicConfig(level=logging.DEBUG, filename="daemon.log", format='%(asctime)s %(levelname)-8s %(message)s',
@@ -102,6 +103,10 @@ class _NonCanonicalTip(RuntimeError):
 
 class _PollReadError(RPCError):
     """This poll has no outstanding data writes; another writer's state is not ours."""
+
+
+class _GenerationLost(Exception):
+    """A competing writer claimed the observed generation first."""
 
 
 def _poll_read(function, *args):
@@ -206,6 +211,16 @@ def update_blockchain():
         return
 
     generation = None
+    claim_attempted = False
+
+    def claim():
+        nonlocal generation, claim_attempted
+        if generation is None:
+            claim_attempted = True
+            generation = query_cache.try_begin_update(expected_generation)
+            if generation is None:
+                raise _GenerationLost
+
     previous_hash = tip.hash if tip is not None else None
     chunk_size = end_block_number - start_block_number
     iterations = chunk_size // MAX_CHUNK_SIZE + 1
@@ -223,18 +238,30 @@ def update_blockchain():
 
                 if generation is None:
                     block = _poll_read(get_block, idx)
-                    generation = query_cache.try_begin_update(expected_generation)
-                    if generation is None:
-                        return
                 else:
                     block = get_block(idx)
                 if (block.get('height') != idx or
                         (previous_hash is not None and block.get('previousblockhash') != previous_hash)):
+                    claim()
                     raise RuntimeError('Fetched block does not extend the canonical chain; verified recovery required')
                 n_utxos = {}
                 d_utxos = {}
 
-                insert_block(block, n_utxos, d_utxos)
+                if generation is None:
+                    try:
+                        insert_block(block, n_utxos, d_utxos, claim)
+                    except BlockLookupError as error:
+                        if not claim_attempted:
+                            raise _PollReadError(str(error)) from error
+                        raise
+                    except Exception:
+                        # Invalid data still fences the cache; never repeat an ambiguous claim.
+                        if not claim_attempted:
+                            claim()
+                        raise
+                    claim()  # A duplicate block may not have needed a write.
+                else:
+                    insert_block(block, n_utxos, d_utxos)
                 previous_hash = block['hash']
                 new_utxos = {**new_utxos, **n_utxos}
                 del_utxos = {**del_utxos, **d_utxos}
@@ -242,6 +269,8 @@ def update_blockchain():
 
             update_addresses(new_utxos, del_utxos)
 
+    except _GenerationLost:
+        return
     except Exception as e:
         logging.error(e)
         raise
